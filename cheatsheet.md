@@ -42,6 +42,8 @@ Rules: keywords not sentences · round all maths · state trade-offs ("X, becaus
 | Redis node | ~100k ops/s · RAM-bound (tens of GB) |
 | Kafka partition | ~10 MB/s; scale by adding partitions |
 
+**Elasticsearch node:** RAM-heavy (heap = ½ RAM, max ~31 GB; other ½ = OS file cache) · SSD · 8–16 vCPU · ~64 GB RAM ↔ 1–2 TB disk (search-heavy) · index ≈ raw × 1.5 × (1 + replicas) · shards 10–50 GB · min 3 nodes · hot-warm tiers for old data.
+
 **When to shard Postgres:** < 1 TB never · 1–10 TB partition + archive + bigger box · > 10 TB or > ~10–20k writes/s sustained → consider. Real triggers: working set > RAM, one primary maxed on writes, restore/migrations take hours. Order: vertical → read replicas → cache → partitioning → shard last.
 
 ## 4. Availability
