@@ -42,6 +42,8 @@ Rules: keywords not sentences · round all maths · state trade-offs ("X, becaus
 | Redis node | ~100k ops/s · RAM-bound (tens of GB) |
 | Kafka partition | ~10 MB/s; scale by adding partitions |
 
+**When to shard Postgres:** < 1 TB never · 1–10 TB partition + archive + bigger box · > 10 TB or > ~10–20k writes/s sustained → consider. Real triggers: working set > RAM, one primary maxed on writes, restore/migrations take hours. Order: vertical → read replicas → cache → partitioning → shard last.
+
 ## 4. Availability
 99.9% = 8.8 h/year · **99.99% = 52 min/year** · 99.999% = 5 min/year. Chain multiplies (two 99.9% parts in series = 99.8%); redundancy adds nines.
 
