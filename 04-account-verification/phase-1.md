@@ -49,9 +49,9 @@ Assumptions: 300 business clients · **3 M verification flows / month** (≈ 100
 | | Calculation | Result |
 |---|---|---|
 | Flows created | 100k / 86,400 s | ~1.2 /s avg → **~15 /s peak** (×12, onboarding spikes at 18:00–22:00 + marketing campaigns) |
-| Widget calls | ~15 per flow (screens + status polls) | ~200 req/s peak |
+| Widget calls | ~2 screen calls + ~20 status polls (SCA ~60 s, poll every 3 s) | ~300 req/s peak (cheap Redis reads) |
 | Client API calls | 4 per flow (create, token, receipt, + accounts/transactions) | ~60 req/s peak |
-| Bank calls | ~5 per flow (consent, auth, accounts, owners, transactions) | ~75 /s peak to banks |
+| Bank calls | ~3 data calls + ~15 consent-status polls | ~270 /s peak, spread over many banks |
 | **Concurrent open flows** | Little's law: 15 /s × ~120 s (user at SCA) | **~1,800 flows waiting at once** |
 
 **The key number is the last one.** Requests per second are tiny; what matters is **~2,000 long-waiting bank sessions**. Holding a thread per session would waste memory → workers must be **async I/O** (asyncio / Go goroutines), and flow state must live in the **database, not in a worker's memory**, so any worker can pick the flow up after SCA.
@@ -183,37 +183,85 @@ flowchart LR
   SW[Expiry + deletion sweeper\ncron] --> PG
 ```
 
-**Happy path (sequence)**
+**Happy path — every call, numbered** (decoupled SCA = push to banking app, IBAN known)
+
+Read it in 4 acts. `autonumber` numbers every arrow; solid = request, dashed = response.
 
 ```mermaid
 sequenceDiagram
-  participant C as Client backend
-  participant Q as Qwist API
-  participant U as User (widget)
-  participant W as Connector worker
-  participant B as Bank
+  autonumber
+  participant C as Fintech backend
+  participant U as User browser (Qwist widget page)
+  participant Q as Qwist backend
+  participant W as Qwist connector worker
+  participant B as Bank (PSD2 API)
+
+  rect rgba(150,150,150,0.12)
+  Note over C,Q: ACT 1 — set up (fintech server ↔ Qwist): 1 call
   C->>Q: POST /onetime/account-verification {name, iban, redirect_uri, state}
-  Q-->>C: {location (widget URL+token), id}
-  C->>U: redirect to location
-  U->>Q: open widget (IBAN known → bank preselected)
-  U->>Q: start login (JWE creds if embedded)  → 202
-  Q->>W: job: start bank session
-  W->>B: create consent / login
-  B-->>W: SCA required (push to banking app)
-  U->>Q: poll status → SCA_REQUIRED
-  Note over U,B: user approves in banking app (10–120 s)
-  W->>B: poll consent status → authorised
-  W->>B: GET accounts + owner names (+ transactions if readout)
-  W->>W: name match → affinity
-  W->>Q: store receipt, state=COMPLETED, issue code
-  U->>Q: poll status → DONE
-  Q-->>U: redirect redirect_uri?code&flow_id&success=true&state
-  U->>C: lands on callback
-  C->>Q: POST /auth/token {code, redirect_uri}
-  Q-->>C: access_token (1 h)
-  C->>Q: GET /rest/account-verifications/{id}
-  Q-->>C: receipt {affinity: VERY_HIGH, ...}
+  Q-->>C: 201 {location: widget URL + token, id: flow_id}
+  C-->>U: HTTP 302 redirect to widget URL (browser navigation, not an API call)
+  end
+
+  rect rgba(120,100,220,0.10)
+  Note over U,B: ACT 2 — user logs in at the bank (widget ↔ Qwist, Qwist ↔ bank)
+  U->>Q: GET /widget/flows/{id} (config, bank preselected from IBAN)
+  Q-->>U: 200 {bank, language, branding}
+  U->>Q: POST /widget/flows/{id}/start
+  Q-->>U: 202 Accepted (work continues in background)
+  Q->>W: enqueue job "start bank session"
+  W->>B: POST /consents (create consent)
+  B-->>W: 201 {consent_id, sca: decoupled}
+  Note over B: bank sends push to user's banking app
+  end
+
+  rect rgba(220,140,60,0.10)
+  Note over U,B: ACT 3 — waiting for SCA (two polling loops run in parallel)
+  loop every ~3 s until DONE (widget ↔ Qwist, cheap Redis read)
+    U->>Q: GET /widget/flows/{id}/status
+    Q-->>U: 200 {state: SCA_PENDING}
+  end
+  loop every ~3–5 s until authorised (worker ↔ bank)
+    W->>B: GET /consents/{consent_id}/status
+    B-->>W: 200 {status: received → valid}
+  end
+  W->>B: GET /accounts (+ owner names)
+  B-->>W: 200 {iban, owners: [Maria Müller]}
+  W->>W: name match → affinity HIGH
+  W->>Q: save receipt, state = COMPLETED, create one-time code
+  U->>Q: GET /widget/flows/{id}/status
+  Q-->>U: 200 {state: DONE, redirect_url with code}
+  end
+
+  rect rgba(60,170,130,0.10)
+  Note over C,Q: ACT 4 — result back to the fintech: 2 calls
+  U-->>C: browser redirect to redirect_uri?code&flow_id&success=true&state
+  C->>Q: POST /auth/token {grant_type=authorization_code, code, redirect_uri}
+  Q-->>C: 200 {access_token (1 h)}
+  C->>Q: GET /rest/account-verifications/{flow_id} (Bearer token)
+  Q-->>C: 200 {matched: {affinity: HIGH}, account: {...}}
+  end
 ```
+
+**Call count per flow (assume SCA takes ~60 s)**
+
+| Between | Calls | What |
+|---|---|---|
+| Fintech → Qwist | **3** | create flow · exchange code · fetch receipt (+2 if readout: `/accounts`, `/transactions`) |
+| Browser navigations | **2** | fintech → widget · widget → fintech callback (redirects, not API calls) |
+| Widget → Qwist | **~2 + ~20** | load config + start · status polls (60 s ÷ 3 s) |
+| Qwist worker → Bank | **~3 + ~15** | create consent · accounts · owners · consent-status polls (60 s ÷ 4 s) |
+| **Total per flow** | **~45** | dominated by the two polling loops |
+
+At 15 flows/s peak → ~300 widget polls/s (Redis reads, trivial) and ~225 bank status polls/s spread over many banks.
+
+**Who waits for what (the part that's easy to mix up)**
+- The **fintech** never polls. After step 2 it just waits for the user's browser to come back with the code (steps after Act 3).
+- The **widget page** polls Qwist, because the bank tells **Qwist's backend** (not the browser) that the user approved.
+- The **worker** polls the bank, because in decoupled SCA the bank has no callback to us — we must ask.
+- The widget **does the final redirect itself** once status = DONE. The redirect is the *result* of the waiting, not the thing being waited for.
+- **Redirect-style SCA** (user is sent to the bank's own login page) needs no polling: the bank redirects the user back to Qwist, and that return is the signal.
+- Polling cost grows with SCA time → poll with backoff (1 s, 2 s, 3 s … max 5 s) or use **SSE / long polling** (one open request, server answers when state changes).
 
 ---
 
