@@ -15,4 +15,5 @@ Method: design → explain back in my own words → timed re-run from a blank pa
 Status: ✅ can explain + recreate in 45 min · 🟡 partial · ⬜ not started
 
 ## Reference notes
+- Concept notes (replication, sharding, CockroachDB, isolation, caching, search, gateway, …) → [concepts/](concepts/README.md)
 - AWS / Terraform / Kubernetes basics → moved to [cloud-practice](https://github.com/rahulpoluri/cloud-practice)
