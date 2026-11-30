@@ -1,0 +1,202 @@
+WEBHOOK DELIVERY SYSTEM — open-banking API (reference answer)
+==============================================================
+Prompt: ~5,000 customer apps (fintechs) register a URL. Notify them when something happens for
+their users (transactions synced, connection expired, verification finished). ~50M events/day.
+Customer servers are sometimes slow/down. No missed events. Customer must be able to verify
+the event came from us.
+
+ONE-LINE IDEA: events already exist -> we store them durably -> deliver them to each customer's URL
+at-least-once, signed, with retries -> one bad customer never slows down the others.
+
+
+1. REQUIREMENTS (5 min)
+-----------------------
+Functional (in scope)
+  - Customer registers / updates / deletes a SUBSCRIPTION: url, event types, gets a signing secret.
+  - Deliver every matching event to the customer's URL.
+  - Retry on failure; customer can see delivery history and REPLAY missed events.
+  - Customer can verify each event came from us (signature).
+Out of scope
+  - Producing the events (bank sync, verification flow) — they arrive on an internal event stream.
+  - End-user signup, customer onboarding, API keys (customer already authenticated).
+  - Analytics dashboards.
+Non-functional
+  - Durable: an accepted event is never lost (at-least-once delivery).
+  - Isolation: one slow/dead customer endpoint must not delay other customers.
+  - Latency: normal case delivered within seconds; no strict ordering guarantee (say it!).
+  - Secure: signed payloads, HTTPS only, no secrets in payloads.
+  - Eventual consistency is fine.
+
+
+2. ESTIMATES (3 min)
+--------------------
+  50M events/day / 100k s  ≈ 500/s average  -> peak 3x ≈ 1,500–2,000/s deliveries
+  Event size ≈ 1 KB (thin event: ids + type, not full data)
+  Storage: 50M x 1 KB = 50 GB/day -> 30-day retention for replay ≈ 1.5 TB
+           (+ deliveries log: ~1–2 attempts/event x ~200 B ≈ 10–20 GB/day)
+  Skew: top 10 customers ≈ 70% of events -> some endpoints get ~100+/s, most get a trickle.
+  -> Postgres for subscriptions (tiny); events/deliveries = big + append-only -> partition by day,
+     drop old partitions (or a log store); Kafka in the middle.
+
+
+3. API (5 min)
+--------------
+Our API (customer calls us, authenticated):
+  POST   /v1/webhooks               {url, event_types:[...]}  -> 201 {id, secret}   (secret shown ONCE)
+  GET    /v1/webhooks               list subscriptions
+  PATCH  /v1/webhooks/{id}          change url / types / pause
+  DELETE /v1/webhooks/{id}
+  POST   /v1/webhooks/{id}/rotate-secret
+  GET    /v1/webhooks/{id}/deliveries?status=failed&cursor=...   delivery history
+  POST   /v1/events/{event_id}/redeliver      or  POST /v1/webhooks/{id}/replay {from, to}
+
+What WE send to the customer's URL:
+  POST https://customer.example.com/hooks
+  Headers:
+    X-Event-Id:   evt_01HF...        (customer dedupes on this = idempotency)
+    X-Timestamp:  1764500000
+    X-Signature:  v1=hex(HMAC_SHA256(secret, timestamp + "." + raw_body))
+  Body:
+    {"id":"evt_01HF...","type":"transactions.synced","created_at":"...",
+     "data":{"account_id":"acc_123","new_count":14}}
+  Customer replies 2xx = delivered. Anything else / timeout (5–10 s) = retry.
+
+Thin event: send ids + what changed, customer calls GET /accounts/acc_123/transactions for the data.
+-> small payloads, no sensitive data in webhooks, and order doesn't matter (they fetch latest state).
+
+
+4. DATA MODEL (5 min)
+---------------------
+subscriptions  (Postgres, small)
+  id, customer_id, url, event_types[], secret (encrypted), status (active/paused/disabled),
+  failure_count, created_at
+events  (append-only, partitioned by day, 30-day retention)
+  id (ULID, time-sortable), customer_id, type, payload jsonb, created_at
+deliveries  (append-only, partitioned by day)
+  id, event_id, subscription_id, attempt_no, status (pending/success/failed/dead),
+  response_code, error, next_retry_at, created_at
+
+
+5. HIGH-LEVEL DESIGN + FLOW (10 min)
+------------------------------------
+
+   [Bank sync / Verification / Connection services]        (producers — OUT OF SCOPE)
+                     |
+                     v  "transactions.synced for acc_123 (customer 42)"
+            +-------------------+
+            | Kafka: events     |  partition key = customer_id
+            +-------------------+
+                     |
+                     v
+            +-------------------+     reads      +------------------+
+            | Fan-out / Router  |--------------->| subscriptions    |
+            | (consumer group)  |  (cached)      | (Postgres+Redis) |
+            +-------------------+                +------------------+
+              | 1. store event row (events table)
+              | 2. which subscriptions want this type? -> one delivery job per subscription
+              v
+            +-------------------------------+
+            | Delivery queue, per customer  |   (Kafka partitions by customer_id,
+            | (isolated lanes)              |    or a queue per big customer)
+            +-------------------------------+
+                     |
+                     v
+            +-------------------+   sign + POST (timeout 5–10 s)   +---------------------+
+            | Delivery workers  |--------------------------------->| Customer endpoint   |
+            | - per-endpoint    |<---------------------------------| (fintech server)    |
+            |   concurrency cap |         2xx / 5xx / timeout      +---------------------+
+            | - circuit breaker |
+            +-------------------+
+               |            |                       |
+         success|      fail |                       | write every attempt
+               v            v                       v
+         mark success   +-----------------+   +-------------------+
+                        | Retry scheduler |   | deliveries table  |
+                        | (next_retry_at, |   | (history/replay)  |
+                        |  backoff+jitter)|   +-------------------+
+                        +-----------------+
+                                |  after ~24h / N attempts
+                                v
+                        +-----------------+     email/alert customer,
+                        | Dead-letter     |---> visible in dashboard,
+                        | (status = dead) |     REPLAY via API
+                        +-----------------+
+
+Flow in words (one event):
+  1. Sync service publishes "transactions.synced, acc_123, customer 42" to Kafka.
+  2. Router consumes it, writes the event row, looks up customer 42's subscriptions (cached),
+     creates one delivery job per matching subscription.
+  3. Delivery worker signs the body with the subscription's secret, POSTs with a short timeout.
+  4. 2xx -> mark success. Fail/timeout -> deliveries row with next_retry_at (backoff), retry later.
+  5. Still failing after ~24h -> dead-letter, alert customer; they replay after fixing their server.
+  6. Customer verifies signature, dedupes on X-Event-Id, returns 200 FAST, processes async.
+
+
+6. DEEP DIVES — the parts an interviewer probes (10 min)
+---------------------------------------------------------
+A) ONE SLOW CUSTOMER MUST NOT BLOCK THE OTHERS (the #1 question)
+   Problem: one shared FIFO queue + a customer whose server hangs 10 s per call -> workers stuck,
+   everyone's events wait (head-of-line blocking).
+   Fix:
+   - Separate lanes per customer (partition by customer_id; dedicated queue for the top 10).
+   - Per-endpoint concurrency limit (e.g. max 10 in flight) — a slow endpoint only uses its own slots.
+   - Short timeout (5–10 s).
+   - Failed attempts leave the main lane -> retry scheduler; main lane keeps flowing.
+   - CIRCUIT BREAKER per endpoint: after e.g. 20 consecutive failures, pause the endpoint,
+     probe every few minutes, email the customer; events still stored, delivered when it recovers.
+
+B) RETRIES
+   Exponential backoff + jitter: 30 s, 2 min, 10 min, 1 h, 3 h, ... up to ~24 h (≈ 10 attempts).
+   Jitter so 1,000 failed deliveries don't all retry in the same second (thundering herd).
+   Retry on 5xx / 429 / timeout / connection error. Don't retry most 4xx (except 408/429).
+   Honour Retry-After if the customer sends it.
+
+C) AT-LEAST-ONCE + IDEMPOTENCY
+   We can't know if "timeout" means "not received" or "received, but 200 got lost" -> we resend.
+   So duplicates WILL happen -> every event has a stable id (X-Event-Id); customer dedupes on it.
+   Exactly-once is not possible over HTTP; at-least-once + idempotent receiver = effectively once.
+   Internally: Kafka commit offsets only after the delivery job is durably stored (no loss on crash).
+
+D) SIGNING (trust)
+   Per-subscription secret, generated by us, shown once, stored encrypted, rotatable
+   (during rotation sign with both old and new for 24 h).
+   Signature = HMAC-SHA256(secret, timestamp + "." + raw_body) in a header — the SECRET is never sent.
+   Customer recomputes and compares (constant-time); rejects if timestamp older than 5 min (replay attack).
+   (Alternative: asymmetric — sign with our private key, publish public key; no shared secret to leak.)
+
+E) ORDERING
+   Not guaranteed (retries reorder things). Say it up front. Mitigation: thin events + created_at
+   (or per-account sequence number); customer fetches the latest state from the API.
+
+F) SECURITY OF REGISTERED URLS
+   HTTPS only. Block private/internal IPs (SSRF: someone registers http://10.0.0.5/admin).
+   Send from fixed egress IPs so customers can allow-list us.
+
+
+7. FAILURES + WHAT NEXT (5 min)
+-------------------------------
+  - Delivery worker crashes mid-send -> job not acked -> redelivered (duplicate, fine: idempotent).
+  - Router crashes -> Kafka offset not committed -> reprocessed (events row: insert ... on conflict do nothing).
+  - Customer down for 2 days -> circuit open, events kept 30 days, replay API.
+  - Postgres down -> Kafka buffers events (retention days) -> catch up after recovery. Postgres: primary
+    + standby, PITR backups.
+  - Traffic spike (month-end sync) -> Kafka absorbs it; scale delivery workers on consumer lag (KEDA/HPA).
+  Observability: per-customer success rate, p95 delivery latency, consumer lag, DLQ size, open circuits.
+  Next: customer dashboard with delivery logs + "send test event" button; ordering per account if needed.
+
+
+WHAT TO SAY IN THE FIRST 60 SECONDS (scoping script)
+----------------------------------------------------
+"Events already exist and arrive on an internal stream, so I'll design delivery only.
+Guarantees: at-least-once with event ids for dedupe, signed with HMAC, no strict ordering.
+The hard part is that 5,000 endpoints have very different reliability, so I'll focus on isolating
+slow customers and on retries."
+
+
+HOW THIS MAPS TO YOUR DRAFT (gaps to remember)
+-----------------------------------------------
+  - Draft designed bank SYNC (fetch workers, banks table) = out of scope -> re-read the question first.
+  - Missing: subscriptions table, deliveries table, per-customer isolation, circuit breaker,
+    backoff+jitter, replay API, HMAC header signing (draft put a secret in the body).
+  - Numbers: 3.4 GB events was PER DAY -> x30 retention; QPS = 50M/100k ≈ 500/s avg.
+  - Kept from draft: at-least-once + idempotency key, retries + DLQ, PITR, eventual consistency.

@@ -1,118 +1,150 @@
-Functional requirements
-------------------------
-the user should be able to shorten the url
-when user clicks short url it should be diverted to original
-fixed timeline for 5 years
-no login
+Design the webhook system for an open-banking API. 
+Business customers (fintechs) register a URL. 
+Whenever something happens for their users (new transactions synced, 
+account connection expired, verification finished), we must notify them.
+ ~5,000 customer apps, ~50M events/day. Customers' servers are sometimes 
+ slow or down.
+ ~20M end users in total, very uneven. The top 10 apps have ~70% of them, and most apps are small.
+Customers must not miss events and must be able to trust the 
+ events really came from us.
+
+
+
+
+ # functional requirements
+
+ ## in scope
+ >fintechs register the url with us with customers unique identification
+ >we need to send them events about new transactions, connection expiry and verification status
+ > should handle the duplicate events
+ > should handle retries
+ > Customer registering their webhook endpoint: in scope, but keep it small. 
+ URL, which event types they want, and a signing secret you generate for them. 
+ That's the input your system needs.
+> assuming 4000 banks
+ 
+## not in scope
+>analytics
+> End users signing up / connecting banks: out of scope. Assume events already exist.
+> Customer (fintech) account creation + API keys: out of scope. Assume the customer is already authenticated.
 
 
 # non functional requirements
-------------------------------
-it should be highly available 99.99
-system should last atleast 5 years without upgrade
-eventual consistency is fine
-link should be retrieved in less than 100 ms in same continent
+> system can be eventually consistent(users can get notifications eventually)
+> 5000 apps with 50M events overall 20Musers
 
-# usage numbers projected
----------------------------
-100000 redirects/day
-50000 new links/day
-load is not evenly distributed
+# imagining the system
+> open banking can be devided into two parts 1) customer facing apis 2) bank facing api
+customer facing apis should be highly avialable to and always inform users of the state
+bank facing api should expect flaky connections and should retry aysnchonouly 
 
+assuming apps users are already in db
 
-# throughput estimation
------------------------
-reads/sec = 10^5/24/60/60 * 10(for peak load) = 11.6 reads/sec
-writes/sec = 50000/24/60/60 * 5(for peak load)= 2.89 writes/sec
+# imagining scale fo the system
+50M events, 20M users at once in db
+for each user 2 events per day
 
-
-# database design
-------------------
-DB choice : since its a simple table with no complex joins and also fixed data strcture also relatively low requests volume
-any db will work, we will take here postgres.
-
-for short url we will take a incrimenting number which is encoded and scrambled to not have any collissions with
-limited size and since it is incrimental we can use ID pk directly for it.
-
-links table
------
-id | BIGINT | 8B PK
-long_url | VARCHAR | 1KB
-expires_at | DATETIME | 8B
+customer facing
+1000request/sec
 
 
-# db size estimation for next 5 years and memory required
-each row = 8+1024+8 = 1040B
-rows in 5 years = 50000 * 365 * 5 = 91250000
-data size in 5 years = 94900000000 = 95GB
+# hld diagram
+/Users/rahulpoluri/Downloads/iteration2.heic
 
-primary key has index so it takes around 
-8B + 24B(for each row for other pointers) * 91250000 = 3 GB
+# apis
+only 1 api to send the response to user involved here
 
-- total disk size = ~96GB taking around 500 GB for safety.
-
-since index and also some cache results have to stored in ram it needs memory for indexes and some extra rows and some
-memory for WAL
-- taking round 8 GB of ram for safety
-
-# logic for converting id to scrambled code b64 code
-N = r"a-zA-Z0-9-_"
-
-def encode(n):
-    # converting into base 64 fixed length
-    # adding some randomness salt using revertible logic for predictability
-
-def decode(string):
-    # remove random salt from the string
-    # converting into number
-
-number of charecters needed are figured by how many unique items required at once so 91250000 in 5 years 
-64^4 = 16777216
-64^5 = 1073741824
-
-5 charecters are eough with some head room so we take 5 charecters
-
-# api design
-------------
-we need two apis here for creation and for accessing the long links
-
-POST /api/v1/short_link
-request body
+post /api/v1/webhook/customer_code
+Body
 {
-    long_link: <str>
+    idempotency_key: dfsf,
+    data_secret: blabalab      # secret which was shared by the user to check if the data is really sent by us which contains data hash made by the secret shared or using private key
+    data: {
+        event_name: new_transaction
+        event_data:{},
+    }
 }
-responses
-SUCCESS 201 created BODY {short_link: <str>}
-FAILURE 422 client error BODY {fastapi body}
-FAILURE 503 server error BODY "server unavailable"
+Responses:
+200 if sent successfully
+4xx data mismatch unexpected data format sent
+5xx server unavialbe or error need to retry
+
+POST /api/v1/register  > endpoint is protected with jwt
+body
+{
+    user_name: dfsf
+    user_code: dfasdf,
+    bank_code: sdfsdfj,
+    user_connection_code: sdfasdfasd
+    webhhok_url: klsdjflskdjflsdk
+}
+201 accepted
+4xx data mismatch unexpected data format sent
+5xx server unavialbe or error need to retry
 
 
-GET /<short_link>
-responses
-SUCCESS 302 temporary redirect HEADERS Location: <long url>
-FAILURE 404 not found
-FAILURE 410 gone  BODY "Link expired"
-FAILURE 503 server error BODY "server unavailable"
+# data model
 
-# diagram
-----------
+> users
+id: BIGINT primary
+user_name: VARCHAR 20
+user_code: BIGINT
 
-/Users/rahulpoluri/Downloads/Screenshot 2026-11-15 at 12.24.49 PM.heic
-
-# removal of expired links 
-can be done by a cron job which runs daily basis and remove the expired links in batches for that day
-removal cron runs in all instances and it can run with postgres pg_try_advisory_lock which ensures only 1 instance
-gets the lock for removal
-
-also ensures that no cron fails then it never sticked to removing state if we maintain one seperate table for storign state
-or we can also use redis with ttl for storing state on which instance got the lock to remove the expried links
+~36B + 24(index)per row
+20*10^6*36  = 1GB
 
 
-# check on non functional requirements satisfied
----------------------------------------
-Availability will be high as we have every made fault tolerant eveyr system and most time taken will be for db
-failure which will be in minutes less than 54 minutes required by 99.99
-we have taken more space then required for 5 years for data storage
-since cache is write through, we will get the links instantly when created 
-if cache miss reteival is less than 10 ms from db as indexes are stored in ram and if cache hit it retrival 
-will be below 5 ms only network delay remains, so this is for the same continent
+>connections
+id: BIGINT
+user_id: BIGINT index
+bank_id: BIGINT  index
+connection_token: VARCHAR 128
+expiry_date: DATETIME
+last_synced: DATETIME
+
+~168B + 48(index) per row
+25*10^6*(168+48) = 5.4GB
+
+
+> Events
+id: BIGINT
+connection_id: BIGINT
+event_name: VARCHAR 20
+event_data: DATETIME
+~44B +24
+50*10^6*(44+24) = 3.4GB
+
+> banks
+id: BIGINT 
+bank_name: VARCHAR 20
+bank_token: VARCHAR 128
+is_alive: bool 1B
+~156B per row +24
+
+4000*(156+24) = 0.00072 negligible
+
+# data size
+10 GB base as per size but taking 64 GB for future considerations
+ram for database is around 30 percent for indexes and other functions
+so 16GB ram
+
+# deepdives
+> as db size is just 64GB one primary and one sync back is enough with point in time recovery system with daily 
+snaphot and wal backups
+> since the data tables are realted well and they are not going to change often and db facing around 1000 req/sec
+which is easy to be handled by the db itself
+> bank facing api service is doing many jobs here which can also divided into api interface with retry, 
+parsing service, scheduler and ratelimter for bank api interace.
+> we need two queues one for sending events to the customer with retries and deadqueue with works something
+like redis/celery with rabbitmq with deadletter queues we need also queue for retring the connection with bank api
+as they can also be flaky.
+> datastore store the documents if any in response for the events and they can be sent to clients in response with 
+s3 link to download, which can be created
+> as we have used idempotency key customer will be able to distiguish between duplicates as we send events atleast once
+
+# checking requirments fullfilled
+
+
+
+
+
