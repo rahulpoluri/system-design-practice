@@ -1,0 +1,211 @@
+Scenario 2, Qwist-shaped (start now, 21:38 → 22:20):
+
+Design rate limiting for a public banking API. ~5,000 customer apps 
+call our API (/accounts, /transactions, /verification). Each customer 
+has a plan: e.g. Starter 10 req/s, Business 100 req/s, Enterprise custom. 
+The API runs on ~20 instances behind a load balancer. Customers must get a 
+clear signal when limited. One customer's burst must never degrade the API 
+for others. Also: banks themselves limit us to ~4 unattended syncs per 
+account per day (PSD2). Make sure we never exceed that either.
+
+# requirement clarifications
+q1) what are this api functions i mean why do they call this to know what ? /accounts, /transactions, /verification
+The customer apps call them to show their users' banking data:
+
+GET /accounts: list a user's connected bank accounts + balances. "Anna has Sparkasse checking, €1,240."
+GET /transactions?account_id=…: that account's transactions, paginated. A budgeting app uses it to categorize spending.
+POST /verification: start an account check, "does this IBAN really belong to Anna?" (the widget flow from D4). Used by lenders and payment apps before paying out.
+
+q2) here the addition of new accouts i out of scope correct? like adding a new accout for a customer on onboarding new customer?
+Yes, out of scope. Onboarding customers, end users connecting new bank accounts, and creating API keys all already exist.
+
+What's in scope: the plan per customer (Starter / Business / Enterprise and its limits). You need to know where the limits are stored and how the rate limiter reads them.
+
+
+# functional requirements
+> design of customer facing api system as well as syncing of users data with the banks
+> customers should be able to do (/accounts, /transactions, /verification)
+> customers pay different amount for different tiers and apis should rate limit then as per it and inform them
+> bank allow only 4 sync request, we need to design system around that limit and show user always latest sync info
+
+# non functional requirements
+> customer facing api should be highly avalable 99.99 availability
+> banks api might be flaky so we need handle them and design retries, circuit break
+> api should be low latency with less than 100 ms of response time within the continent(assumed)
+
+
+# api models
+
+GET /accounts?user=<user_id>  (authentication required)
+Body
+{
+    meta: {
+        client_id: <id>,  # got from jwt key
+        client_allowed_request_per_day: <limit>'
+        requests_left: <number>
+    },
+    body:{
+        user_id: <id>,
+        user_full_name: <name>
+        connected_banks: [
+            {
+                account_id: <id>,
+                bank_name: <name>,
+                account_balance: <balance>,
+                currency: <currency>
+            }
+        ]
+}
+}
+success: 200
+failures: 401 not authorised, 404 not found, 501 server unavailable, 429 too many requests(limit used)
+
+
+GET /transactions?account_id=<id>    (authentication required)
+Body
+{
+    meta: {
+        client_id: <id>,  # got from jwt key
+        client_allowed_request_per_day: <limit>'
+        requests_left: <number>,
+        limit: <nooflines>,
+        cursor: <cursor_id>
+    },
+    body:[
+        {
+            transaction_id:<id>,
+            transaction_type: <debit/credit>
+            transaction_amount: <amount>,
+            transaction_currencu: <currency>
+            recipient: <recepient_reference>
+        }
+    ]
+}
+success: 200
+failures: 401 not authorised, 404 not found, 501 server unavailable, 429 too many requests(limit used)
+
+
+POST /Verification (authentication required)
+Request BODY
+{
+    account_id: <IBAN>
+    first_name: <name>,
+    last_name: <name>,
+    bank_name: <name>
+}
+
+Response Body
+{
+    meta: {
+        client_id: <id>,  # got from jwt key
+        client_allowed_request_per_day: <limit>'
+        requests_left: <number>,
+    },
+    body:{
+        Iban_exists: bool,
+        is_account_name: bool,
+        is_first_name: <complete/partial/no>
+        is_last_name: <complete/partial/no>
+    }
+}
+success: 200
+failures: 401 not authorised, 404 not found, 501 server unavailable, 429 too many requests(limit used)
+
+<<api design is taking lot of time>>
+
+
+
+# hld
+
+
+# data design
+>clients
+id: BIGINT primary
+client_name: VARCHAR 20
+client_password_hash: Varchar 64
+client_email: VARCHAR 20
+client_limit: INTEGER 4
+client_usage: INTEGER 4
+
+5000 * 150B rows negligible 
+
+>registered_accounts
+id: BIGINT primary 8+24
+account_id: BIGINT index 8+24
+first_name: VARCHAR 20 
+last_name: VARCHAR 20
+created: DATETIME  8
+last_synced: Datetime 8
+client_id: BIGINT foreign key 8
+
+Assume about 200 accounts per customer on average. 
+5,000 × 200 = 1M connected accounts, which is where the 1M came from.
+
+10^6*(128B) = ~0.5GB
+
+
+>transactions (should be cleaned up every transaction after 24 months)
+id: BIGINT 8 +24
+transaction_id: BIGINT 8 
+transaction_type: VARCHAR 20
+amount: INTEGER 4
+currency: VARCHAR 10
+client_id: BIGINT index 8+24 FK
+
+10^6*100*12*2*106 = 255GB
+
+>verifications  (should be cleaned up every 60 days(assumed))
+id: BIGINT 8 +24
+account_id: BIGINT  FK 8 +24
+first_name: VARCHAR 20
+last_name: VARCHAR 20
+bank_name: VARCHAR 20
+client_id: BIGINT index 8 +24
+
+assuming 100 verifications a day
+5000*100*60*160B = ~5GB
+
+> banks
+id: BIGINT
+bank_name: VARCHAR 20
+token: varchar 64
+is_available: bool
+
+negligible
+
+>sync_retries  (needs cleaning every month)
+id: BIGINT 8+24
+account_id: BIGINT 8 FK
+retry_count: INTEGER 4
+last_succssful_synced: DATETIME 8
+last_tried_sync: Datetime 8
+
+assuming 40k sync per day
+40000*30*60  ~1GB
+
+<<also took lot of time to come up with this tables>>
+
+# data size
+total 260GB *1.5 ~512GB 
+ram around 30 percent 128GB
+
+# estimate the system size
+Traffic: 5,000 customers × ~2 req/s on average ≈ 10k req/s, with a peak around 30k req/s (3×).
+customer only reads here and write are happened via sync 
+Reads vs writes: about 95% are GET /accounts and /transactions, 
+roughly 9.5k/s. About 5% trigger a sync or a verification, roughly 500/s. Those are the expensive ones.
+
+
+
+# deepdives
+> since data is very structured it is suitable to use sql database with constraints on structured
+> sync db replica with async read replicas with PIT recovery we should keep snapshorts everyday with wal logs
+> this is a read heavy system and we need to have more read replicas which can be async
+> the request are round 10k read and writes/s  so which is slighly over a db can handle so we need to divide
+db into multiple modes with each carrying a seperate data tables with thier own sync and read replicas inform
+transactions is going to be huge we can move that to a different db node but current estimate is very less
+> client should be rate limited in bursts to limit him from consuming all limits at once using moving window ratelimter
+> each table is embeded with client id so every select query should be emebded with client id to have tenency speration
+
+
+
