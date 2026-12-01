@@ -76,3 +76,31 @@ Unit (pure logic, adapters with fixtures) · **contract tests** (our API schema,
 
 ## 9. Monitoring
 Golden signals: **latency (p50/p99) · traffic · errors · saturation** · per-dependency error rate (feeds the circuit breaker) · queue depth / DLQ size · alerts on SLO burn, not on every error · tracing id through all services.
+
+## 10. Which DB for what
+| Type | Example | Use for |
+|---|---|---|
+| Relational | Postgres, CockroachDB | money, relations, ACID, ad-hoc queries — **default** |
+| Key-value/cache | Redis | counters, rate limits, cache, locks, TTL |
+| Wide-column | Cassandra | huge write volume, key access, time series |
+| Document | MongoDB, DynamoDB | flexible schema, raw JSON per bank |
+| Search | Elasticsearch | full-text/fuzzy; DB stays source of truth |
+| Blob | S3 | files, raw payloads, exports |
+| Stream | Kafka | events, many consumers, replay |
+| Time-series | TimescaleDB | metrics over time |
+| Graph | Neo4j | many-hop relationships (fraud rings) |
+Say: "Postgres by default (money → ACID), Redis for counters/cache, S3 for raw, Kafka for events; add others only with a reason."
+
+**Postgres vs CockroachDB:** PG = one primary + replicas, vertical scale, failover via Patroni, Read Committed. CRDB = all nodes write, auto-split ranges, Raft 3 copies, distributed ACID, **Serializable**, client must **retry on 40001**, higher write latency, PG wire-compatible, use **UUID keys** (sequential = hot range). Never call a bank API inside a transaction.
+
+## 11. Hashing, encryption, signing
+| Family | Examples | Reversible | Use for |
+|---|---|---|---|
+| Hash | SHA-256 | no | checksums, dedupe keys, integrity |
+| Password hash | bcrypt, Argon2 | no (slow + salt) | passwords |
+| HMAC | HMAC-SHA256 | no (needs secret) | webhook signatures, request signing |
+| Symmetric | AES-256-GCM | yes, same key | data at rest: bank tokens, encrypted columns |
+| Asymmetric | RSA, ECC | yes, private key | key exchange (TLS), small secrets |
+| Signature | RS256, ES256, Ed25519 | — (verify) | JWT RS256, TLS certs, eIDAS (PSD2) |
+| Encoding | Base64 | yes, anyone | format only — NOT security |
+TLS = asymmetric handshake → AES traffic. JWT = signed not encrypted (HS256 = HMAC, RS256 = signature). Bank tokens = AES-GCM, key in KMS (envelope). Words: **hash** passwords, **encrypt** tokens, **sign** messages, **verify** (not decode).
